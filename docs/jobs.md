@@ -195,9 +195,10 @@ queued dependents: with queued dependents behind the reserved slot it returns
 That closes the window where a cancel could otherwise record a spurious
 failure (now a spurious Failed Job + log) for a run that is about to start.
 
-Not yet covered: `run::recover_failed` still writes no log file, so a
-restart-recovery Failed Job opens with "Log file not found." See
-[Stale job cancellation records a Failed Job](change/2026-11-27-stale-job-cancellation-failed-job.md).
+Restart/shutdown recovery writes the same kind of log for every row it
+converts (see [Recovery](#recovery-stale-accepted-job-runs) below), so the
+Failed Jobs it produces always open with content instead of "Log file not
+found."
 
 ### Recovery: stale accepted Job Runs
 
@@ -210,11 +211,37 @@ terminal commit `run::cancel` and the run task itself use:
 ```text
 stale *_started_at (owning process gone)
               │
-    run::recover_failed(reason)
+    run::recover_failed(RecoveryReason, log dir)
               │
    ONE TX: lifecycle failure cols +
-       event + Failed Job row
+       event + Failed Job row ──▶ job id
+              │
+   write <job log dir>/<job id>.log:
+       reason message ("server restarted" /
+       "server shutdown") + what became of
+       the output, if any
 ```
+
+Recovery has no captured output to persist: the process that captured it is
+gone. What became of that output depends on the [`RecoveryReason`], so the
+reason is a value rather than a bare string — it is the failure message the
+lifecycle records *and* it selects the log sentence:
+
+| Reason | What became of the captured output |
+|---|---|
+| `RecoveryReason::Restarted` | Interrupted, not unwound: a download's or split's temp file is still in the log directory under its temp-file name |
+| `RecoveryReason::Shutdown` | Discarded: `cancel_all` aborted the run task, and dropping it dropped the temp file |
+
+Both record the reason as the failure message, so `/jobs/{id}/log` explains the
+row instead of answering "Log file not found." The log is written strictly
+after the terminal transaction commits, so a rolled-back recovery leaves no
+orphan log behind. (`ArchiveRequest` exposes no log directory, so archive runs
+capture no output at all; the log's "any output it captured" sentence is
+vacuous for them.)
+
+The log write shares one helper with cancellation
+(`run::persist_no_output_log`); the failure message and the reason sentence are
+values, so each terminal outcome reads as its own reason over one shape.
 
 Unlike `submit`/`cancel`, `recover_failed` takes no `JobRegistry` reservation
 and claims no `TerminalGate` — it is safe without either only because of

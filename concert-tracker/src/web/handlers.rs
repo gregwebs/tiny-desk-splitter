@@ -3084,6 +3084,53 @@ mod tests {
         assert!(!body.contains("Log file not found."), "{body}");
     }
 
+    #[tokio::test]
+    async fn job_log_renders_the_log_a_restart_recovery_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::connection::open_in_memory().unwrap();
+        let concert = db::seeds::SeedContext::new(&conn)
+            .seed_media_concert(
+                dir.path(),
+                db::seeds::SeedMediaConcert {
+                    lifecycle: db::seeds::SeedLifecycleConcert {
+                        downloaded: true,
+                        ..Default::default()
+                    },
+                    source_file: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Stale: split_started_at set by a process that is gone.
+        db::lifecycle::try_mark_split_started(&conn, concert.id).unwrap();
+        let state = app_state(conn, dir.path());
+
+        {
+            let conn = state.db.lock().unwrap();
+            crate::lifecycle::fail_in_progress_jobs(
+                &conn,
+                crate::jobs::run::RecoveryReason::Restarted,
+                Some(&state.jobs.log_dir()),
+            )
+            .unwrap();
+        }
+
+        let failed = state.concerts.failed_job_history(concert.id).unwrap();
+        assert_eq!(failed.len(), 1);
+        let response = job_log(State(state.clone()), Path(failed[0].id))
+            .await
+            .map_err(|e| format!("{e:?}"))
+            .expect("job_log must render for the recovered job id");
+        let body = body_text(response.into_response()).await;
+        assert!(body.contains("server restarted"), "{body}");
+        assert!(body.contains("No execution output"), "{body}");
+        assert!(
+            body.contains("orphaned temp file in this Job Run"),
+            "{body}"
+        );
+        assert!(!body.contains("Log file not found."), "{body}");
+    }
+
     #[test]
     fn swapped_card_embeds_expanded_list_with_fresh_count() {
         let workdir = tempfile::tempdir().unwrap();

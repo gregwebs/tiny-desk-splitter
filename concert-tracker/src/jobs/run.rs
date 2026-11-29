@@ -218,7 +218,14 @@ pub fn cancel<R: JobCancellation>(
         let commit = commit_failure_tx(conn, request, &key, CANCELLED_BY_USER);
         registry.abort_and_release(&key);
         let job_id = commit.context("Failed to commit cancelled terminal")?;
-        persist_cancellation_log(log_dir, job_id, request, &key, CancelLogReason::AbortedRun);
+        persist_no_output_log(
+            log_dir,
+            job_id,
+            request,
+            &key,
+            CANCELLED_BY_USER,
+            NoOutputReason::AbortedRun,
+        );
         return Ok(CancelOutcome::CancelledRunning);
     }
 
@@ -234,7 +241,14 @@ pub fn cancel<R: JobCancellation>(
     if request.has_stale_in_progress(conn)? {
         let job_id = commit_failure_tx(conn, request, &key, CANCELLED_BY_USER)
             .context("Failed to commit cancelled terminal")?;
-        persist_cancellation_log(log_dir, job_id, request, &key, CancelLogReason::StaleRow);
+        persist_no_output_log(
+            log_dir,
+            job_id,
+            request,
+            &key,
+            CANCELLED_BY_USER,
+            NoOutputReason::StaleRow,
+        );
         return Ok(CancelOutcome::MarkedStaleFailed);
     }
     Ok(CancelOutcome::NoSuchActiveJob)
@@ -242,9 +256,10 @@ pub fn cancel<R: JobCancellation>(
 
 /// Convert a stale accepted Job Run (found at process start or during
 /// graceful shutdown) into a Failed Job in one transaction — lifecycle
-/// failure columns, event, and Failed Job row — without an in-process
-/// registry reservation or terminal gate. Used by restart/shutdown recovery
-/// in `crate::lifecycle::fail_in_progress_jobs`.
+/// failure columns, event, and Failed Job row — then write the Failed Job's
+/// log under `log_dir` (see `docs/jobs.md`), without an in-process registry
+/// reservation or terminal gate. Used by restart/shutdown recovery in
+/// `crate::lifecycle::fail_in_progress_jobs`.
 ///
 /// Safe without a gate because of *where* it runs, not because contention is
 /// checked here: at startup it runs before the `JobRegistry` exists (so there
@@ -260,9 +275,59 @@ pub fn cancel<R: JobCancellation>(
 pub fn recover_failed<R: JobCancellation>(
     conn: &Connection,
     request: &R,
-    reason: &str,
+    reason: RecoveryReason,
+    log_dir: Option<&Path>,
 ) -> Result<()> {
-    commit_failure_tx(conn, request, &request.key(), reason).map(|_job_id| ())
+    let key = request.key();
+    let message = reason.message();
+    let job_id = commit_failure_tx(conn, request, &key, message)?;
+    // Strictly after the commit: a rolled-back recovery writes no orphan log.
+    persist_no_output_log(
+        log_dir,
+        job_id,
+        request,
+        &key,
+        message,
+        reason.no_output_reason(),
+    );
+    Ok(())
+}
+
+/// Why restart/shutdown recovery is closing out a stale accepted Job Run. The
+/// two reasons are the failure message the lifecycle records *and* the fate of
+/// the output the interrupted run had captured, which is not the same in both
+/// cases:
+///
+/// - a restart interrupts the accepting process without unwinding it, so its
+///   temp file is still on disk under its `NamedTempFile` name;
+/// - graceful shutdown aborts the run task first (`cancel_all`), and dropping
+///   that task drops the `NamedTempFile`, deleting the captured output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryReason {
+    /// Startup recovery: the process that accepted the run died without
+    /// reaching a terminal outcome.
+    Restarted,
+    /// Graceful-shutdown recovery, after `JobRegistry::cancel_all` aborted the
+    /// still-running task.
+    Shutdown,
+}
+
+impl RecoveryReason {
+    /// The failure message recorded on the lifecycle failure column, the
+    /// event, and the Failed Job row.
+    pub fn message(self) -> &'static str {
+        match self {
+            RecoveryReason::Restarted => "server restarted",
+            RecoveryReason::Shutdown => "server shutdown",
+        }
+    }
+
+    fn no_output_reason(self) -> NoOutputReason {
+        match self {
+            RecoveryReason::Restarted => NoOutputReason::Interrupted,
+            RecoveryReason::Shutdown => NoOutputReason::AbortedAtShutdown,
+        }
+    }
 }
 
 async fn run<R: JobRequest>(
@@ -375,44 +440,62 @@ fn finish_step_failure<R: JobRequest>(
     persist_failure_log(job_id, registry, key, temp_file, log_dir);
 }
 
-/// Why a cancelled Failed Job has no execution output to show.
+/// Why a Failed Job that no in-process run task finished has no execution
+/// output to show.
 #[derive(Debug, Clone, Copy)]
-enum CancelLogReason {
+enum NoOutputReason {
     /// A won cancellation aborted the run task, which discards the output it
     /// had captured into its temp file (`NamedTempFile` deletes on drop).
     AbortedRun,
     /// No run task exists in this process: the accepting process is gone, so
     /// whatever output its run captured cannot be shown.
     StaleRow,
+    /// Startup recovery for a row whose accepting process is gone. The run was
+    /// interrupted rather than asked to stop, so whatever it captured is still
+    /// sitting in the log directory under its temp-file name.
+    Interrupted,
+    /// Graceful-shutdown recovery: the run task was aborted before it could
+    /// persist the output it had captured, discarding that temp file.
+    AbortedAtShutdown,
 }
 
-impl CancelLogReason {
+impl NoOutputReason {
     fn sentence(self) -> &'static str {
         match self {
-            CancelLogReason::AbortedRun => {
+            NoOutputReason::AbortedRun => {
                 "the cancellation aborted the run before it persisted the output it had captured"
             }
-            CancelLogReason::StaleRow => {
+            NoOutputReason::StaleRow => {
                 "the process that accepted the run is gone, so the output it \
                  captured cannot be shown"
+            }
+            NoOutputReason::Interrupted => {
+                "the process that accepted the run is gone, so any output it \
+                 captured survives only as an orphaned temp file in this Job Run's log directory"
+            }
+            NoOutputReason::AbortedAtShutdown => {
+                "shutdown aborted the run before it persisted the output it had captured"
             }
         }
     }
 }
 
-/// The whole content of a Failed Job log file that has no captured output.
-struct CancellationLog {
+/// The whole content of a Failed Job log file that has no captured output:
+/// the failure message, why no output exists, and which Job Run it belongs to.
+struct NoOutputLog<'a> {
+    message: &'a str,
     job_name: &'static str,
     concert_id: i64,
-    reason: CancelLogReason,
+    reason: NoOutputReason,
 }
 
-impl CancellationLog {
+impl NoOutputLog<'_> {
     fn text(self) -> String {
         format!(
-            "{CANCELLED_BY_USER}\n\n\
+            "{}\n\n\
              No execution output is available for this Job Run: {}.\n\n\
              job: {}\nconcert: {}\n",
+            self.message,
             self.reason.sentence(),
             self.job_name,
             self.concert_id,
@@ -420,27 +503,29 @@ impl CancellationLog {
     }
 }
 
-/// Write the log file for a cancellation that had nothing to persist. The
-/// Failed Job row is the durable record; the log is auxiliary, so a failure
-/// here is warned about rather than turned into a second error surface — the
-/// same contract `persist_failure_log` has for captured output.
-fn persist_cancellation_log<R: JobCancellation>(
+/// Write the log file for a Failed Job that had nothing to persist. The Failed
+/// Job row is the durable record; the log is auxiliary, so a failure here is
+/// warned about rather than turned into a second error surface — the same
+/// contract `persist_failure_log` has for captured output.
+fn persist_no_output_log<R: JobCancellation>(
     log_dir: Option<&Path>,
     job_id: i64,
     request: &R,
     key: &JobKey,
-    reason: CancelLogReason,
+    message: &str,
+    reason: NoOutputReason,
 ) {
     let Some(dir) = log_dir else { return };
     if let Err(error) = std::fs::create_dir_all(dir) {
         tracing::warn!(
-            "failed to create cancellation log directory {}: {}",
+            "failed to create job log directory {}: {}",
             dir.display(),
             error
         );
         return;
     }
-    let log = CancellationLog {
+    let log = NoOutputLog {
+        message,
         job_name: request.job_name(),
         concert_id: key.concert_id,
         reason,
@@ -450,11 +535,7 @@ fn persist_cancellation_log<R: JobCancellation>(
         .and_then(|mut temp| temp.write_all(log.text().as_bytes()).map(|()| temp))
         .and_then(|temp| temp.persist(&path).map_err(|e| e.error));
     if let Err(error) = write {
-        tracing::warn!(
-            "failed to write cancellation log to {}: {}",
-            path.display(),
-            error
-        );
+        tracing::warn!("failed to write job log to {}: {}", path.display(), error);
     }
 }
 

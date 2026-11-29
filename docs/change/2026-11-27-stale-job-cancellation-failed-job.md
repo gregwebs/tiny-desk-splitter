@@ -126,8 +126,10 @@ The implemented tests:
 
 ## Residual
 
-`run::recover_failed` still writes no log file, so a restart/shutdown-recovery
-Failed Job opens with "Log file not found." Recovery is not a user cancellation;
-fixing it needs the log directory threaded into `lifecycle::fail_in_progress_jobs`
-and its two call sites (`bin/concert_web.rs` at startup and shutdown). Recorded
-in `docs/jobs.md`, not fixed here.
+`run::recover_failed` still wrote no log file at the time of this change, so a
+restart/shutdown-recovery Failed Job opened with "Log file not found." That
+residual is now closed by
+[Restart recovery Failed Jobs get a log](2026-11-29-restart-recovery-failed-job-log.md),
+which threads the log directory into `lifecycle::fail_in_progress_jobs` and its
+two call sites (`bin/concert_web.rs` at startup and shutdown) and reuses the
+same log-writing helper (now `run::persist_no_output_log`).
