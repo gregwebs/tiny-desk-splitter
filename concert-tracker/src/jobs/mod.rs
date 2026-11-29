@@ -926,7 +926,8 @@ pub fn check_dependencies(splitter: Option<&SplitterCli>) -> Vec<String> {
 }
 
 /// The per-process Job Run log directory: `<working_dir>/log/job` (see
-/// [`JobConfig::log_dir`]). Every cancellation writes its synthesized log here.
+/// [`JobConfig::log_dir`]). Every cancellation and every restart/shutdown
+/// recovery writes its synthesized log here.
 pub fn job_log_dir(working_dir: &Path) -> PathBuf {
     working_dir.join("log").join("job")
 }

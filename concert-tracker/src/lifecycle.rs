@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use crate::concert_media::{find_downloaded_file, MediaRemovalError};
 use crate::db;
 use crate::events::{self, Event};
+use crate::jobs::run::RecoveryReason;
 use crate::jobs::{JobKind, JobRegistry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,17 +279,26 @@ pub fn cancel_job(
 }
 
 /// Convert every stale accepted Job Run (download, split, archive) into a
-/// transactional Failed Job via [`crate::jobs::run::recover_failed`]. Used at
-/// server startup (before the registry exists) and after graceful shutdown's
+/// transactional Failed Job via [`crate::jobs::run::recover_failed`], each
+/// with its synthesized log under `log_dir`. Used at server startup (before
+/// the registry exists) and after graceful shutdown's
 /// `JobRegistry::cancel_all` (once every slot/gate is already gone) — see
 /// `recover_failed`'s doc comment for why no gate/reservation is needed here.
-pub fn fail_in_progress_jobs(conn: &Connection, error: &str) -> Result<InProgressFailureCount> {
+/// The [`RecoveryReason`] is the failure message recorded on every row and
+/// also selects the log's explanation of what happened to the output the
+/// interrupted run had captured.
+pub fn fail_in_progress_jobs(
+    conn: &Connection,
+    reason: RecoveryReason,
+    log_dir: Option<&Path>,
+) -> Result<InProgressFailureCount> {
     let download_ids = ids_with_column(conn, "download_started_at")?;
     for id in &download_ids {
         crate::jobs::run::recover_failed(
             conn,
             &crate::jobs::download::DownloadCancellation::new(*id),
-            error,
+            reason,
+            log_dir,
         )?;
     }
 
@@ -297,7 +307,8 @@ pub fn fail_in_progress_jobs(conn: &Connection, error: &str) -> Result<InProgres
         crate::jobs::run::recover_failed(
             conn,
             &crate::jobs::split::SplitCancellation::new(*id),
-            error,
+            reason,
+            log_dir,
         )?;
     }
 
@@ -306,7 +317,8 @@ pub fn fail_in_progress_jobs(conn: &Connection, error: &str) -> Result<InProgres
         crate::jobs::run::recover_failed(
             conn,
             &crate::jobs::archive::ArchiveCancellation::new(*id),
-            error,
+            reason,
+            log_dir,
         )?;
     }
 
@@ -1039,7 +1051,7 @@ mod tests {
         db::lifecycle::try_mark_split_started(&conn, split_id).unwrap();
         db::lifecycle::try_mark_archive_started(&conn, archive_id).unwrap();
 
-        let counts = fail_in_progress_jobs(&conn, "server restarted").unwrap();
+        let counts = fail_in_progress_jobs(&conn, RecoveryReason::Restarted, None).unwrap();
 
         assert_eq!(
             counts,
@@ -1107,9 +1119,86 @@ mod tests {
     }
 
     #[test]
+    fn restart_recovery_writes_a_log_for_every_kind() {
+        // The Jobs page links every Failed Job to `/jobs/{id}/log`, so each
+        // recovered kind must get its synthesized log — not just a row.
+        let log_root = tempfile::tempdir().unwrap();
+        let log_dir = log_root.path().join("log").join("job");
+        let conn = db::connection::open_in_memory().unwrap();
+        let download_id = insert_concert(&conn, "Download Log", &["One"]);
+        let split_id = insert_concert(&conn, "Split Log", &["One"]);
+        let archive_id = insert_concert(&conn, "Archive Log", &["One"]);
+
+        db::lifecycle::try_mark_download_started(&conn, download_id).unwrap();
+        db::lifecycle::mark_download_succeeded(&conn, split_id, "mp4").unwrap();
+        db::lifecycle::try_mark_split_started(&conn, split_id).unwrap();
+        db::lifecycle::try_mark_archive_started(&conn, archive_id).unwrap();
+
+        fail_in_progress_jobs(&conn, RecoveryReason::Restarted, Some(&log_dir)).unwrap();
+
+        let failed = db::failed_jobs::list_failed_jobs(&conn, 10).unwrap();
+        assert_eq!(failed.len(), 3);
+        for (id, name) in [
+            (download_id, "download"),
+            (split_id, "split"),
+            (archive_id, "archive"),
+        ] {
+            let job = failed
+                .iter()
+                .find(|j| j.concert_id == id && j.name == name)
+                .unwrap_or_else(|| panic!("no {name} Failed Job for concert {id}"));
+            let path = crate::jobs::job_log_path(&log_dir, job.id);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(text.contains("server restarted"), "{text}");
+            assert!(
+                text.contains("No execution output"),
+                "the log must say why there is no output: {text}"
+            );
+            assert!(
+                text.contains("orphaned temp file in this Job Run's log directory"),
+                "{text}"
+            );
+            assert!(text.contains(name), "{text}");
+            assert!(text.contains(&id.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn shutdown_recovery_log_explains_the_aborted_output() {
+        // A startup recovery leaves the interrupted run's temp file behind, so
+        // its log points at that orphan. Shutdown aborted the run task first,
+        // which dropped the NamedTempFile, so its log must not claim an orphan
+        // exists. Both record the reason that caused the failure.
+        let log_root = tempfile::tempdir().unwrap();
+        let log_dir = log_root.path().join("log").join("job");
+        let conn = db::connection::open_in_memory().unwrap();
+        let id = insert_concert(&conn, "Shutdown Log", &["One"]);
+        db::lifecycle::try_mark_download_started(&conn, id).unwrap();
+
+        fail_in_progress_jobs(&conn, RecoveryReason::Shutdown, Some(&log_dir)).unwrap();
+
+        let failed = db::failed_jobs::list_failed_jobs(&conn, 10).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].failure_message, "server shutdown");
+        let path = crate::jobs::job_log_path(&log_dir, failed[0].id);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(text.contains("server shutdown"), "{text}");
+        assert!(
+            text.contains("shutdown aborted the run before it persisted"),
+            "{text}"
+        );
+        assert!(!text.contains("orphaned"), "{text}");
+    }
+
+    #[test]
     fn recovery_is_transactional_per_kind() {
         // An event-insert failure for one stale kind rolls back that kind's
-        // lifecycle/Failed-Job writes without touching the others.
+        // lifecycle/Failed-Job writes without touching the others — and the
+        // log is written only after the commit, so no orphan log survives.
+        let log_root = tempfile::tempdir().unwrap();
+        let log_dir = log_root.path().join("log").join("job");
         let conn = db::connection::open_in_memory().unwrap();
         let download_id = insert_concert(&conn, "Download Tx", &["One"]);
         let split_id = insert_concert(&conn, "Split Tx", &["One"]);
@@ -1126,7 +1215,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = fail_in_progress_jobs(&conn, "server restarted").unwrap_err();
+        let error =
+            fail_in_progress_jobs(&conn, RecoveryReason::Restarted, Some(&log_dir)).unwrap_err();
         assert!(
             error.to_string().contains("split_error"),
             "expected the rejected split_error event in the error chain, got: {error:#}"
@@ -1151,13 +1241,25 @@ mod tests {
         let download_concert = db::concerts::get_concert(&conn, download_id).unwrap();
         assert!(download_concert.download_started_at.is_none());
         assert_eq!(download_concert.download_errors.len(), 1);
+        let download_failed: Vec<_> = db::failed_jobs::list_failed_jobs(&conn, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.concert_id == download_id)
+            .collect();
+        assert_eq!(download_failed.len(), 1);
+
+        // The split's rolled-back Failed Job left no log behind; the committed
+        // download's log is the only file in the directory.
+        let mut logs: Vec<_> = std::fs::read_dir(&log_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        logs.sort();
+        let expected = std::ffi::OsString::from(format!("{}.log", download_failed[0].id));
         assert_eq!(
-            db::failed_jobs::list_failed_jobs(&conn, 10)
-                .unwrap()
-                .iter()
-                .filter(|j| j.concert_id == download_id)
-                .count(),
-            1
+            logs,
+            vec![expected],
+            "only the committed recovery row may have a log"
         );
     }
 
@@ -1174,7 +1276,7 @@ mod tests {
         db::lifecycle::try_mark_archive_started(&conn, id).unwrap();
         db::lifecycle::mark_archive_succeeded(&conn, id).unwrap();
 
-        let counts = fail_in_progress_jobs(&conn, "server restarted").unwrap();
+        let counts = fail_in_progress_jobs(&conn, RecoveryReason::Restarted, None).unwrap();
 
         assert_eq!(
             counts,

@@ -125,9 +125,9 @@ failed, a queued dependent was dropped before a task was spawned, a stale
 database in-progress flag was marked failed, or no active job existed. Running
 and stale cancellations append the relevant `*_error` with `cancelled by user`
 and insert the Failed Job row in the same transaction as that `*_error`; a
-cancelled Failed Job carries a log file recording the cancellation (recovery
-rows still may not — see the non-goal in
-[Stale job cancellation records a Failed Job](change/2026-11-27-stale-job-cancellation-failed-job.md)).
+cancelled or recovered Failed Job carries a log file recording the outcome (see
+[Stale job cancellation records a Failed Job](change/2026-11-27-stale-job-cancellation-failed-job.md)
+and [Restart recovery Failed Jobs get a log](change/2026-11-29-restart-recovery-failed-job-log.md)).
 Dropping a queued dependent records no lifecycle event because no task started,
 and a merely reserved-not-activated slot writes nothing: with queued
 dependents the outcome remains `DroppedQueued`, otherwise it is
@@ -136,7 +136,8 @@ dependents the outcome remains `DroppedQueued`, otherwise it is
 Restart recovery marks stale in-progress rows failed instead of only clearing
 flags: `download_started_at` becomes `download_error`, `split_started_at`
 becomes `split_error`, and `archive_started_at` becomes `archive_error`, using
-`server restarted` as the error text at web startup. The CLI
+`server restarted` as the error text at web startup and `server shutdown` at
+graceful shutdown, with a synthesized log per recovered Failed Job. The CLI
 `reset-in-progress` command remains a manual escape hatch that only clears the
 started flags.
 
